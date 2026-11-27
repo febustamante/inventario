@@ -1945,22 +1945,39 @@ function renderMiStock(){
     </div>`).join('') : '<div class="card" style="text-align:center;padding:30px;color:var(--tx3)">Sin productos con ese nombre</div>'}`;
 }
 
-// ══════ TRACTORISTAS: una hora de inicio y una de término por día + hectáreas por partes iguales ══════
+// ══════ TRACTORISTAS: reparto de hectáreas del día entre los tractoristas que participaron + horas + horas extras ══════
 // Pestaña solo para Eduardo (cerrillos), Héctor (paine) y José (rulo).
-// La hora del día se asigna a todos los tractoristas de las órdenes TERMINADAS de esa fecha.
-// Las hectáreas del día se reparten en partes iguales entre esos tractoristas.
-// Se guarda una fila por tractorista en tractorista_horas (misma hora para todos).
+// Por cada día con órdenes TERMINADAS se suma el total de hectáreas y el dosificador elige, con una lista
+// de casillas, qué tractoristas participaron. Cada uno lleva su propia hora de inicio, de término y descanso.
+// Las hectáreas se reparten: partes iguales entre los marcados, proporcional a las horas, o manual.
+// Se guarda una fila por tractorista en tractorista_horas (columnas nuevas: metodo, ha_manual, descanso_min).
+// Los días guardados con la versión antigua (metodo vacío) siguen calculándose como antes: partes iguales
+// entre los tractoristas de las órdenes y la misma hora para todos. Solo cambian si se vuelven a guardar.
 const TRACT_DESDE_DEFECTO = '2026-09-01';
+const TRACT_JORNADA_DEFECTO = 8;   // horas normales por día; lo que pase de esto se cuenta como hora extra
 let tractHoras = [];          // filas de tractorista_horas del dosificador actual
 let tractHorasUser = null;
 let tractCargando = false;
+let trJornada = (() => { try{ const v = parseFloat(localStorage.getItem('tr:jornada')); return (v>0 && v<=24) ? v : TRACT_JORNADA_DEFECTO; }catch(_){ return TRACT_JORNADA_DEFECTO; } })();
+// Estado del editor "Reparto del día" (vive en memoria para no perderse al repintar la pestaña)
+let trEd = { userId:null, fecha:null, sel:{}, metodo:'iguales', abierto:false, cands:[] };
 
 const tr2 = n => (Number(n)||0).toLocaleString('es-CL',{minimumFractionDigits:2,maximumFractionDigits:2});
+const trRed = n => Math.round((Number(n)||0)*100)/100;
 const trHoyISO = () => new Date().toLocaleDateString('sv-SE',{timeZone:'America/Santiago'});
 const trHoraDecimal = t => { const [h,m]=String(t||'00:00').slice(0,5).split(':').map(Number); return h + (m||0)/60; };
 // Horas entre inicio y término; si el término es menor, se asume que cruzó medianoche
 function trHorasEntre(hi, ht){ let d = trHoraDecimal(ht) - trHoraDecimal(hi); if(d<0) d += 24; return d; }
+// Horas trabajadas = entre inicio y término menos el descanso (colación) en minutos
+function trHorasNetas(hi, ht, desc){
+  if(!hi || !ht) return 0;
+  return Math.max(0, trHorasEntre(hi, ht) - (parseFloat(desc)||0)/60);
+}
 const trFechaLarga = iso => String(iso).split('-').reverse().join('-');
+const trEsc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const trKey = n => String(n||'').trim().replace(/\s+/g,' ').toUpperCase();
+const trHHMM = t => String(t||'').slice(0,5);
+const TR_METODOS = { iguales:'Partes iguales', horas:'Proporcional a las horas', manual:'Manual' };
 function trRango(){
   return {
     desde: document.getElementById('tr-desde')?.value || TRACT_DESDE_DEFECTO,
@@ -1982,18 +1999,31 @@ function trDias(desde, hasta){
   });
   return Object.keys(porDia).sort().reverse().map(fch => ({fecha: fch, ordenes: porDia[fch]}));
 }
-const trDiasConOrdenes = (desde, hasta) => trDias(desde, hasta).slice(0,10);
 
-// Fila(s) de horas guardadas para una fecha (todas comparten la misma hora)
-function trHorasDelDia(fecha){
-  return tractHoras.find(r => r.fecha === fecha) || null;
-}
+// Nombres de tractoristas de las órdenes del día (sin repetir, ordenados)
 function trTractoresDelDia(ords){
-  return [...new Set(ords.flatMap(o => ((o.detalle?.infoAplicacion?.equipos)||[])
-    .map(e => String(e.tractorista||'').trim()).filter(Boolean)))].sort();
+  const vistos = {};
+  ords.forEach(o => ((o.detalle?.infoAplicacion?.equipos)||[]).forEach(e => {
+    const n = String(e.tractorista||'').trim();
+    if(n && !vistos[trKey(n)]) vistos[trKey(n)] = n;
+  }));
+  return Object.values(vistos).sort((a,b) => a.localeCompare(b,'es'));
 }
 
-function trDatosDia(fecha, ords){
+// Reparte las hectáreas: 'iguales' | 'horas' (proporcional a las horas) | 'manual' (lo escrito a mano)
+function trRepartirHa(metodo, total, partes){
+  const n = partes.length;
+  if(!n) return [];
+  if(metodo === 'manual') return partes.map(p => parseFloat(p.haManual) || 0);
+  if(metodo === 'horas'){
+    const suma = partes.reduce((s,p) => s + (p.horas||0), 0);
+    if(suma > 0) return partes.map(p => total * (p.horas||0) / suma);
+  }
+  return partes.map(() => total / n);
+}
+
+// Todo lo del día en un solo objeto: lo usan la pantalla, el PDF y el Excel
+function trModeloDia(fecha, ords){
   const filas = ords.map(o => ({
     num: o.detalle?.numeroOrden || o.id,
     ha: parseFloat(o.detalle?.hectareas) || 0,
@@ -2001,39 +2031,60 @@ function trDatosDia(fecha, ords){
   })).sort((a,b) => String(a.num).localeCompare(String(b.num), 'es', {numeric:true}));
   const haTotal = filas.reduce((s,x) => s + x.ha, 0);
   const haConTractor = filas.filter(x => x.nombres.length).reduce((s,x) => s + x.ha, 0);
-  const trabajadores = trTractoresDelDia(ords);
-  const parte = trabajadores.length ? haConTractor / trabajadores.length : 0;
-  const hd = trHorasDelDia(fecha);
-  const horasDia = hd ? trHorasEntre(hd.hora_inicio, hd.hora_termino) : 0;
-  const detalle = hd ? `${String(hd.hora_inicio).slice(0,5)}–${String(hd.hora_termino).slice(0,5)}` : '';
-  const horas = trabajadores.map(n => ({nombre: n, horas: horasDia, hayRegistro: !!hd, detalle}));
   const sinTractor = filas.filter(x => !x.nombres.length).length;
-  return {filas, haTotal, haConTractor, trabajadores, parte, horas, sinTractor};
+  const nombresOrd = trTractoresDelDia(ords);
+  const rows = tractHoras.filter(r => r.fecha === fecha);
+  const nuevas = rows.filter(r => r.metodo);
+  let modo, metodo, partes;
+  if(nuevas.length){
+    modo = 'nuevo'; metodo = nuevas[0].metodo;
+    partes = nuevas.map(r => ({nombre: r.tractorista, hi: trHHMM(r.hora_inicio), ht: trHHMM(r.hora_termino),
+      desc: parseFloat(r.descanso_min)||0, haManual: r.ha_manual}))
+      .sort((a,b) => a.nombre.localeCompare(b.nombre,'es'));
+  }else if(rows.length){
+    // Registro de la versión antigua: misma hora para todos y partes iguales entre los tractoristas de las órdenes
+    modo = 'antiguo'; metodo = 'iguales';
+    const porNombre = {}; rows.forEach(r => { porNombre[trKey(r.tractorista)] = r; });
+    partes = nombresOrd.map(n => { const r = porNombre[trKey(n)] || rows[0];
+      return {nombre: n, hi: trHHMM(r.hora_inicio), ht: trHHMM(r.hora_termino), desc: 0}; });
+  }else{
+    modo = 'sin'; metodo = 'iguales';
+    partes = nombresOrd.map(n => ({nombre: n, hi:'', ht:'', desc:0}));
+  }
+  partes.forEach(p => {
+    p.horas = trHorasNetas(p.hi, p.ht, p.desc);
+    p.extra = Math.max(0, p.horas - trJornada);
+    p.hayRegistro = !!(p.hi && p.ht);
+  });
+  // Con el reparto nuevo se reparte TODO el día; con el antiguo, solo lo de órdenes con tractorista (como antes)
+  const base = modo === 'nuevo' ? haTotal : haConTractor;
+  const has = trRepartirHa(metodo, base, partes);
+  partes.forEach((p,i) => { p.ha = has[i]; });
+  const haAsignada = partes.reduce((s,p) => s + p.ha, 0);
+  return {fecha, filas, haTotal, haConTractor, sinTractor, modo, metodo, reparto: partes, haAsignada,
+          ordenes: filas.map(x => x.num)};
 }
 
 function trResumen(desde, hasta){
   const dias = trDias(desde, hasta);
   const mapa = {};
-  const get = n => (mapa[n] = mapa[n] || {nombre:n, ha:0, horas:0, dias:[]});
-  let totalHa = 0, sinTractorHa = 0, nOrdenes = 0;
+  const get = n => (mapa[trKey(n)] = mapa[trKey(n)] || {nombre:n, ha:0, horas:0, extras:0, dias:[]});
+  let totalHa = 0, sinRepartirHa = 0, nOrdenes = 0, diasPendientes = 0;
   dias.forEach(({fecha, ordenes: ords}) => {
-    const d = trDatosDia(fecha, ords);
+    const d = trModeloDia(fecha, ords);
     nOrdenes += ords.length;
     totalHa += d.haTotal;
-    sinTractorHa += d.haTotal - d.haConTractor;
-    d.trabajadores.forEach(n => {
-      const t = get(n);
-      const h = d.horas.find(x => x.nombre === n);
-      t.ha += d.parte;
-      t.horas += h ? h.horas : 0;
-      t.dias.push({
-        fecha, parte: d.parte, horas: h ? h.horas : 0, detalle: h ? h.detalle : '',
-        ordenes: d.filas.filter(x => x.nombres.includes(n)).map(x => x.num)
-      });
+    sinRepartirHa += Math.max(0, d.haTotal - d.haAsignada);
+    if(d.modo === 'sin') diasPendientes++;
+    d.reparto.forEach(p => {
+      const t = get(p.nombre);
+      t.ha += p.ha; t.horas += p.horas; t.extras += p.extra;
+      t.dias.push({fecha, ha: p.ha, horas: p.horas, extra: p.extra,
+        detalle: p.hayRegistro ? `${p.hi}–${p.ht}${p.desc ? ' (desc. '+p.desc+' min)' : ''}` : '', ordenes: d.ordenes});
     });
   });
   const lista = Object.values(mapa).sort((a,b) => (b.ha - a.ha) || a.nombre.localeCompare(b.nombre));
-  return {lista, totalHa, sinTractorHa, nOrdenes};
+  return {lista, totalHa, sinRepartirHa, nOrdenes, diasPendientes, nDias: dias.length};
 }
 
 async function cargarTractoristas(){
@@ -2050,6 +2101,7 @@ async function cargarTractoristas(){
   }finally{
     tractHorasUser = usuario;   // se marca aunque falle, para no reintentar en bucle
     tractCargando = false;
+    trEd.fecha = null;          // fuerza a rearmar el editor con lo recién cargado
   }
   refresh();
 }
@@ -2057,120 +2109,285 @@ function tractCargarSiFalta(){
   if(curUser && tractHorasUser !== curUser.id) cargarTractoristas();
 }
 
-// Guarda UNA hora para el día: reemplaza lo que hubiera de esa fecha y asigna la hora a todos los tractoristas del día
-async function tractGuardarHoras(){
-  const fecha = document.getElementById('tr-f-fecha')?.value;
-  const hi = document.getElementById('tr-f-hi')?.value;
-  const ht = document.getElementById('tr-f-ht')?.value;
-  if(!fecha || !hi || !ht){ showToast('Faltan fecha, hora de inicio o de término','err'); return; }
-  if(hi === ht){ showToast('La hora de inicio y la de término son iguales','err'); return; }
+// ── Editor del día ──────────────────────────────────────────────────────────
+function trEdInit(fecha){
   const ords = (trDias(fecha, fecha)[0]||{}).ordenes || [];
-  const nombres = trTractoresDelDia(ords);
-  if(!nombres.length){ showToast('Ese día no tiene órdenes terminadas con tractorista','err'); return; }
-  const { error: eDel } = await sb.from('tractorista_horas').delete()
-    .eq('dosificador', curUser.id).eq('fecha', fecha);
+  const m = trModeloDia(fecha, ords);
+  trEd = { userId: curUser.id, fecha, sel:{}, abierto: trEd.abierto, cands:[],
+           metodo: m.modo === 'nuevo' ? m.metodo : 'iguales' };
+  m.reparto.forEach(p => {
+    trEd.sel[trKey(p.nombre)] = { nombre: p.nombre, hi: p.hi||'', ht: p.ht||'', desc: p.desc||0,
+      haManual: (m.modo === 'nuevo' && m.metodo === 'manual') ? String(trRed(p.ha)) : '' };
+  });
+}
+function trEdAsegurar(fecha){
+  if(trEd.fecha !== fecha || trEd.userId !== curUser.id) trEdInit(fecha);
+}
+// Candidatos de la lista: primero los de las órdenes del día, luego los operadores activos
+function trCandidatos(fecha){
+  const ords = (trDias(fecha, fecha)[0]||{}).ordenes || [];
+  const vistos = {}; const lista = [];
+  const add = (n, enOrden) => { const k = trKey(n); if(!k || vistos[k]) return; vistos[k] = 1; lista.push({key:k, nombre:String(n).trim(), enOrden}); };
+  trTractoresDelDia(ords).forEach(n => add(n, true));
+  Object.values(trEd.sel).forEach(s => add(s.nombre, false));
+  const activos = (maqOperadores||[]).filter(o => o.activo !== false).map(o => o.nombre);
+  (activos.length ? activos : OPERADORES).slice().sort((a,b) => String(a).localeCompare(String(b),'es')).forEach(n => add(n, false));
+  return lista;
+}
+function trEdPartes(){
+  return Object.values(trEd.sel).sort((a,b) => a.nombre.localeCompare(b.nombre,'es')).map(s => ({
+    nombre: s.nombre, hi: s.hi, ht: s.ht, desc: parseFloat(s.desc)||0, haManual: s.haManual,
+    horas: trHorasNetas(s.hi, s.ht, s.desc)
+  }));
+}
+
+function trToggle(i, marcado){
+  const c = trEd.cands[i]; if(!c) return;
+  if(marcado) trEd.sel[c.key] = trEd.sel[c.key] || { nombre:c.nombre, hi:'', ht:'', desc:0, haManual:'' };
+  else delete trEd.sel[c.key];
+  refresh();
+}
+function trSetCampo(i, campo, valor){
+  const s = trEd.sel[(trEd.keys||[])[i]]; if(!s) return;
+  s[campo] = valor;
+  refresh();
+}
+function trSetMetodo(v){ trEd.metodo = TR_METODOS[v] ? v : 'iguales'; refresh(); }
+function trCambiarFecha(){ trEd.fecha = null; refresh(); }
+function trAbrirDia(fecha){
+  trEd.fecha = null;
+  const el = document.getElementById('tr-f-fecha'); if(el) el.value = fecha;
+  trEd.abierto = true;
+  refresh();
+  setTimeout(() => document.getElementById('tr-editor')?.scrollIntoView({behavior:'smooth', block:'start'}), 60);
+}
+function trCambiarJornada(v){
+  const n = parseFloat(String(v).replace(',','.'));
+  if(!(n > 0 && n <= 24)){ showToast('La jornada debe estar entre 0 y 24 horas','err'); refresh(); return; }
+  trJornada = n;
+  try{ localStorage.setItem('tr:jornada', String(n)); }catch(_){}
+  refresh();
+}
+function trPuedeColumnas(msg){ return /metodo|ha_manual|descanso_min|column|schema cache/i.test(String(msg||'')); }
+
+// Guarda el reparto del día: reemplaza lo que hubiera de esa fecha. Si algo falla, devuelve lo anterior.
+async function tractGuardarReparto(){
+  if(!curUser) return;
+  const fecha = trEd.fecha;
+  const ords = (trDias(fecha, fecha)[0]||{}).ordenes || [];
+  if(!fecha || !ords.length){ showToast('Ese día no tiene órdenes terminadas','err'); return; }
+  const partes = trEdPartes();
+  if(!partes.length){ showToast('Marca al menos un tractorista','err'); return; }
+  for(const p of partes){
+    if(!p.hi || !p.ht){ showToast('Falta la hora de inicio o de término de '+p.nombre,'err'); return; }
+    if(p.hi === p.ht){ showToast('La hora de inicio y la de término de '+p.nombre+' son iguales','err'); return; }
+    if(p.desc < 0){ showToast('El descanso de '+p.nombre+' no puede ser negativo','err'); return; }
+    if(p.horas <= 0){ showToast('Las horas de '+p.nombre+' quedan en cero: revisa el descanso','err'); return; }
+  }
+  const total = trModeloDia(fecha, ords).haTotal;
+  if(trEd.metodo === 'manual'){
+    const suma = partes.reduce((s,p) => s + (parseFloat(p.haManual)||0), 0);
+    if(partes.some(p => !(parseFloat(p.haManual) >= 0) || p.haManual === '')){ showToast('Escribe las hectáreas de cada tractorista','err'); return; }
+    if(Math.abs(suma - total) > 0.01){ showToast(`Las hectáreas suman ${tr2(suma)} y el día tiene ${tr2(total)}`,'err'); return; }
+  }
+  const previas = tractHoras.filter(r => r.fecha === fecha).map(r => { const c = {...r}; delete c.id; delete c.creado_en; return c; });
+  const { error: eDel } = await sb.from('tractorista_horas').delete().eq('dosificador', curUser.id).eq('fecha', fecha);
   if(eDel){ showToast('No se pudo actualizar: '+eDel.message,'err'); return; }
-  const filas = nombres.map(t => ({fecha, dosificador: curUser.id, tractorista: t, hora_inicio: hi, hora_termino: ht}));
+  const filas = partes.map(p => ({
+    fecha, dosificador: curUser.id, tractorista: p.nombre, hora_inicio: p.hi, hora_termino: p.ht,
+    descanso_min: Math.round(p.desc), metodo: trEd.metodo,
+    ha_manual: trEd.metodo === 'manual' ? trRed(parseFloat(p.haManual)) : null
+  }));
   const { error } = await sb.from('tractorista_horas').insert(filas);
-  if(error){ showToast('No se guardó: '+error.message,'err'); return; }
-  showToast('Horas guardadas para '+nombres.length+' tractoristas');
+  if(error){
+    if(previas.length) await sb.from('tractorista_horas').insert(previas);   // deja el día como estaba
+    showToast(trPuedeColumnas(error.message)
+      ? 'Falta ejecutar el script de la base (columnas nuevas de tractorista_horas). No se cambió nada.'
+      : 'No se guardó: '+error.message, 'err');
+    await cargarTractoristas();
+    return;
+  }
+  showToast('Reparto guardado: '+partes.length+(partes.length===1?' tractorista':' tractoristas'));
+  trEd.fecha = null;
   await cargarTractoristas();
 }
 
 async function tractEliminarDia(fecha){
-  if(!confirm('¿Eliminar las horas de este día?')) return;
+  if(!confirm('¿Eliminar el reparto y las horas de este día?')) return;
   const { error } = await sb.from('tractorista_horas').delete()
     .eq('dosificador', curUser.id).eq('fecha', fecha);
   if(error){ showToast('No se pudo eliminar: '+error.message,'err'); return; }
-  showToast('Horas del día eliminadas');
+  showToast('Reparto del día eliminado');
+  trEd.fecha = null;
   await cargarTractoristas();
+}
+
+// ── Pantalla ────────────────────────────────────────────────────────────────
+function trEditorHTML(fSel){
+  const inp = 'display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;padding:10px;border:1px solid var(--bd2);border-radius:10px;font-size:14px;background:#fff';
+  const lab = 'display:block;min-width:0;font-size:12px;color:var(--tx3)';
+  const btn = 'padding:10px 16px;border:none;border-radius:10px;background:var(--vino);color:#fff;font-weight:700;font-size:14px;cursor:pointer';
+  const ords = (trDias(fSel, fSel)[0]||{}).ordenes || [];
+  const total = ords.reduce((s,o) => s + (parseFloat(o.detalle?.hectareas)||0), 0);
+  trEd.cands = trCandidatos(fSel);
+  const partes = trEdPartes();
+  trEd.keys = partes.map(p => trKey(p.nombre));
+  const has = trRepartirHa(trEd.metodo, total, partes);
+  const nSel = partes.length;
+
+  const lista = trEd.cands.map((c,i) => `
+    <label style="display:flex;align-items:center;gap:10px;padding:9px 4px;border-bottom:1px solid var(--bd2);font-size:14px;cursor:pointer">
+      <input type="checkbox" ${trEd.sel[c.key] ? 'checked' : ''} onchange="trToggle(${i}, this.checked)" style="width:18px;height:18px;flex-shrink:0">
+      <span style="flex:1;min-width:0">${trEsc(c.nombre)}</span>
+      ${c.enOrden ? '<span style="font-size:11px;color:var(--tx3)">en las órdenes</span>' : ''}
+    </label>`).join('');
+
+  const tarjetas = partes.map((p,i) => {
+    const key = trEd.keys[i];
+    const extra = Math.max(0, p.horas - trJornada);
+    return `
+    <div style="border:1px solid var(--bd2);border-radius:12px;padding:10px 12px;margin-bottom:8px;background:#fff">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;margin-bottom:8px">
+        <b style="font-size:14px;min-width:0">${trEsc(p.nombre)}</b>
+        <span style="font-size:18px;font-weight:800;color:var(--vino);flex-shrink:0">${tr2(has[i])} ha</span>
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:8px">
+        <label style="${lab}">Inicio<input type="time" value="${trEsc(p.hi)}" onchange="trSetCampo(${i},'hi',this.value)" style="${inp}"></label>
+        <label style="${lab}">Término<input type="time" value="${trEsc(p.ht)}" onchange="trSetCampo(${i},'ht',this.value)" style="${inp}"></label>
+        <label style="${lab}">Descanso (min)<input type="number" inputmode="numeric" min="0" step="5" value="${p.desc||0}" onchange="trSetCampo(${i},'desc',this.value)" style="${inp}"></label>
+      </div>
+      ${trEd.metodo === 'manual' ? `<label style="${lab};margin-top:8px">Hectáreas<input type="number" inputmode="decimal" min="0" step="0.01" value="${trEsc(trEd.sel[key]?.haManual ?? '')}" onchange="trSetCampo(${i},'haManual',this.value)" style="${inp}"></label>` : ''}
+      <div style="display:flex;justify-content:space-between;font-size:12px;margin-top:8px;color:var(--tx3)">
+        <span>${tr2(p.horas)} h trabajadas</span>
+        <span style="${extra>0 ? 'color:#b45309;font-weight:700' : ''}">${extra>0 ? tr2(extra)+' h extras' : 'sin horas extras'}</span>
+      </div>
+    </div>`;
+  }).join('');
+
+  const suma = has.reduce((s,x) => s + x, 0);
+  const cuadra = Math.abs(suma - total) <= 0.01;
+  const hayDia = ords.length > 0;
+  return `
+  <div id="tr-editor" class="card" style="padding:14px;margin-bottom:12px">
+    <div style="font-weight:700;margin-bottom:4px">Reparto del día</div>
+    <div style="font-size:12px;color:var(--tx3);margin-bottom:10px">Elige la fecha, marca quiénes participaron y pon la hora de cada uno. Las hectáreas se reparten solo entre los marcados.</div>
+    <label style="${lab};margin-bottom:10px">Fecha<input type="date" id="tr-f-fecha" value="${fSel}" onchange="trCambiarFecha()" style="${inp}"></label>
+    ${hayDia ? `
+    <div style="background:var(--vino);color:#fff;border-radius:12px;padding:10px 14px;margin-bottom:10px">
+      <div style="font-size:12px;opacity:.85">Terminado ese día · ${ords.length} ${ords.length===1?'orden':'órdenes'}</div>
+      <div style="font-size:24px;font-weight:800">${tr2(total)} ha</div>
+    </div>
+    <details ${trEd.abierto ? 'open' : ''} ontoggle="trEd.abierto = this.open" style="border:1px solid var(--bd2);border-radius:12px;padding:6px 12px;margin-bottom:10px;background:#fff">
+      <summary style="cursor:pointer;font-weight:700;font-size:14px;padding:6px 0">Tractoristas del día · ${nSel} ${nSel===1?'seleccionado':'seleccionados'}</summary>
+      <div style="margin-top:4px">${lista}</div>
+    </details>
+    <label style="${lab};margin-bottom:10px">Cómo repartir las hectáreas
+      <select onchange="trSetMetodo(this.value)" style="${inp}">
+        ${Object.keys(TR_METODOS).map(k => `<option value="${k}" ${trEd.metodo===k?'selected':''}>${TR_METODOS[k]}</option>`).join('')}
+      </select>
+    </label>
+    ${nSel ? tarjetas : '<div style="color:var(--tx3);font-size:13px;padding:6px 0 10px">Marca en la lista a los tractoristas que participaron.</div>'}
+    ${nSel ? `<div style="font-size:12px;margin-bottom:10px;${cuadra ? 'color:var(--tx3)' : 'color:#b00;font-weight:700'}">Asignado: ${tr2(suma)} de ${tr2(total)} ha${cuadra ? '' : ' · no cuadra con el total del día'}</div>` : ''}
+    <button onclick="tractGuardarReparto()" style="${btn}">Guardar reparto del día</button>`
+    : '<div style="color:var(--tx3);font-size:13px;padding:8px 0">Ese día no tiene órdenes terminadas.</div>'}
+  </div>`;
 }
 
 function renderTractoristas(){
   const {desde, hasta} = trRango();
-  const {lista, totalHa, sinTractorHa, nOrdenes} = trResumen(desde, hasta);
-  const fSel = document.getElementById('tr-f-fecha')?.value || trHoyISO();
-  const hdSel = trHorasDelDia(fSel);
+  const {lista, totalHa, sinRepartirHa, nOrdenes, diasPendientes, nDias} = trResumen(desde, hasta);
+  const fSel = document.getElementById('tr-f-fecha')?.value || (trDias(desde, hasta)[0]||{}).fecha || trHoyISO();
+  trEdAsegurar(fSel);
   const inp = 'display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;padding:10px;border:1px solid var(--bd2);border-radius:10px;font-size:14px;background:#fff';
   const lab = 'display:block;min-width:0;font-size:12px;color:var(--tx3)';
   const grid2 = 'display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-bottom:10px';
   const btn = 'padding:10px 16px;border:none;border-radius:10px;background:var(--vino);color:#fff;font-weight:700;font-size:14px;cursor:pointer';
-
-  // Registros de horas por día (una hora por día, con sus tractoristas)
-  const porFecha = {};
-  tractHoras.forEach(r => { (porFecha[r.fecha] = porFecha[r.fecha] || []).push(r); });
-  const registros = Object.keys(porFecha).filter(f => f >= desde && f <= hasta).sort().reverse();
-  const filasHoras = registros.length ? registros.map(f => {
-    const rs = porFecha[f]; const r0 = rs[0];
-    return `<div style="padding:8px 0;border-bottom:1px solid var(--bd2);font-size:13px">
-      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-        <span><b>${trFechaLarga(f)}</b> · ${String(r0.hora_inicio).slice(0,5)} – ${String(r0.hora_termino).slice(0,5)} · ${tr2(trHorasEntre(r0.hora_inicio, r0.hora_termino))} h</span>
-        <button onclick="tractEliminarDia('${f}')" style="border:none;background:none;color:#b00;cursor:pointer;font-size:12px">Eliminar</button>
-      </div>
-      <div style="color:var(--tx3);font-size:12px;margin-top:2px">${rs.map(r => r.tractorista).join(', ')}</div>
-    </div>`;
-  }).join('') : '<div style="color:var(--tx3);font-size:13px;padding:8px 0">Sin horas registradas en el período.</div>';
+  const totalExtras = lista.reduce((s,t) => s + t.extras, 0);
 
   const filasTract = lista.length ? lista.map(t => `
     <details class="card" style="padding:12px 14px;margin-bottom:8px">
       <summary style="display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer;list-style:none">
-        <div style="font-weight:700;font-size:15px;min-width:0">${t.nombre}</div>
+        <div style="font-weight:700;font-size:15px;min-width:0">${trEsc(t.nombre)}</div>
         <div style="text-align:right;flex-shrink:0">
           <div style="font-size:18px;font-weight:800;color:var(--vino)">${tr2(t.ha)} ha</div>
           <div style="font-size:11px;color:var(--tx3)">${tr2(t.horas)} h · ${t.dias.length} días</div>
+          <div style="font-size:11px;${t.extras>0 ? 'color:#b45309;font-weight:700' : 'color:var(--tx3)'}">${tr2(t.extras)} h extras</div>
         </div>
       </summary>
       <div style="margin-top:10px;font-size:12px">
         ${t.dias.slice().sort((a,b) => a.fecha < b.fecha ? -1 : 1).map(x => `
           <div style="padding:6px 0;border-bottom:1px solid var(--bd2)">
-            <div style="display:flex;justify-content:space-between;gap:8px"><span>${trFechaLarga(x.fecha)}</span><span>${tr2(x.parte)} ha${x.detalle ? ' · '+x.detalle+' · '+tr2(x.horas)+' h' : ' · sin horas'}</span></div>
-            <div style="color:var(--tx3)">Órdenes ${x.ordenes.join(', ')}</div>
+            <div style="display:flex;justify-content:space-between;gap:8px"><span>${trFechaLarga(x.fecha)}</span><span>${tr2(x.ha)} ha${x.detalle ? ' · '+x.detalle+' · '+tr2(x.horas)+' h' : ' · sin horas'}${x.extra>0 ? ' · <b style="color:#b45309">'+tr2(x.extra)+' extras</b>' : ''}</span></div>
+            <div style="color:var(--tx3)">Órdenes del día: ${x.ordenes.join(', ')}</div>
           </div>`).join('')}
       </div>
     </details>`).join('')
     : '<div class="card" style="text-align:center;padding:24px;color:var(--tx3)">Sin órdenes con tractorista en el período.</div>';
 
   return `
-  <div class="section-header"><div class="section-title">Tractoristas</div><div class="section-sub">${curUser.desc} · ${trFechaLarga(desde)} al ${trFechaLarga(hasta)}</div></div>
+  <div class="section-header"><div class="section-title">Tractoristas</div><div class="section-sub">${trEsc(curUser.desc)} · ${trFechaLarga(desde)} al ${trFechaLarga(hasta)}</div></div>
 
   <div class="card" style="padding:14px;margin-bottom:12px">
     <div style="${grid2}">
       <label style="${lab}">Desde<input type="date" id="tr-desde" value="${desde}" onchange="refresh()" style="${inp}"></label>
       <label style="${lab}">Hasta<input type="date" id="tr-hasta" value="${hasta}" onchange="refresh()" style="${inp}"></label>
     </div>
-    <div style="font-weight:700;margin-bottom:4px">Horas del día</div>
-    <div style="font-size:12px;color:var(--tx3);margin-bottom:10px">Una hora de inicio y una de término por día. Se asigna a todos los tractoristas de las órdenes terminadas de esa fecha.</div>
-    <label style="${lab};margin-bottom:10px">Fecha<input type="date" id="tr-f-fecha" value="${fSel}" onchange="refresh()" style="${inp}"></label>
-    <div style="${grid2}">
-      <label style="${lab}">Hora inicio<input type="time" id="tr-f-hi" value="${hdSel ? String(hdSel.hora_inicio).slice(0,5) : ''}" style="${inp}"></label>
-      <label style="${lab}">Hora término<input type="time" id="tr-f-ht" value="${hdSel ? String(hdSel.hora_termino).slice(0,5) : ''}" style="${inp}"></label>
-    </div>
-    <button onclick="tractGuardarHoras()" style="${btn}">Guardar horas del día</button>
+    <label style="${lab};margin-bottom:4px">Jornada normal (horas por día)
+      <input type="number" inputmode="decimal" min="1" max="24" step="0.5" value="${trJornada}" onchange="trCambiarJornada(this.value)" style="${inp}">
+    </label>
+    <div style="font-size:11px;color:var(--tx3);margin-bottom:12px">Lo que pase de esta jornada se cuenta como hora extra. Las horas descuentan el descanso de cada tractorista.</div>
+    <button onclick="trDescargarExcel()" style="${btn}">Descargar Excel del período</button>
   </div>
+
+  ${trEditorHTML(fSel)}
 
   <div class="card" style="padding:14px;margin-bottom:12px;background:var(--vino);color:#fff">
     <div style="font-size:12px;opacity:.85">Total de la cuenta en el período</div>
     <div style="font-size:26px;font-weight:800">${tr2(totalHa)} ha</div>
-    <div style="font-size:12px;opacity:.85">${nOrdenes} órdenes terminadas${sinTractorHa>0 ? ' · '+tr2(sinTractorHa)+' ha sin tractorista asignado' : ''}</div>
+    <div style="font-size:12px;opacity:.85">${nOrdenes} órdenes terminadas · ${tr2(totalExtras)} h extras${sinRepartirHa>0.005 ? ' · '+tr2(sinRepartirHa)+' ha sin repartir' : ''}</div>
   </div>
+  ${diasPendientes > 0 ? `<div class="card" style="padding:10px 14px;margin-bottom:12px;border:1px solid #b45309;color:#b45309;font-size:13px"><b>${diasPendientes} ${diasPendientes===1?'día':'días'} sin repartir</b> de ${nDias} con órdenes terminadas. Ábrelos en la lista de abajo para marcar a los tractoristas y poner las horas.</div>` : ''}
 
-  ${trListaPDF(desde, hasta)}
+  ${trListaDias(desde, hasta)}
 
-  <div style="font-weight:700;margin:6px 0 8px">Hectáreas y horas por tractorista</div>
-  ${filasTract}
-
-  <div style="font-weight:700;margin:14px 0 6px">Horas registradas por día</div>
-  <div class="card" style="padding:6px 14px">${filasHoras}</div>`;
+  <div style="font-weight:700;margin:6px 0 8px">Hectáreas, horas y horas extras por tractorista</div>
+  ${filasTract}`;
 }
 
-// ══════ PDF POR DÍA (tractoristas): últimos 10 días con órdenes terminadas ══════
-// Reparto: hectáreas del día ÷ número de tractoristas del día. Horas: las del día para cada tractorista.
+// Lista de días del período con su estado y accesos a repartir / PDF / eliminar
+function trListaDias(desde, hasta){
+  const dias = trDias(desde, hasta);
+  const b = 'padding:7px 12px;border:none;border-radius:10px;background:var(--vino);color:#fff;font-weight:700;font-size:12px;cursor:pointer';
+  const b2 = 'padding:7px 12px;border:1px solid var(--bd2);border-radius:10px;background:#fff;color:var(--vino);font-weight:700;font-size:12px;cursor:pointer';
+  const filas = dias.map(x => {
+    const d = trModeloDia(x.fecha, x.ordenes);
+    const estado = d.modo === 'nuevo' ? `<span style="color:#15803d">Repartido · ${d.reparto.length} ${d.reparto.length===1?'tractorista':'tractoristas'}</span>`
+      : d.modo === 'antiguo' ? '<span style="color:var(--tx3)">Registro antiguo (partes iguales)</span>'
+      : '<span style="color:#b45309;font-weight:700">Sin repartir</span>';
+    return `<div style="padding:9px 0;border-bottom:1px solid var(--bd2);font-size:13px">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+        <span><b>${trFechaLarga(x.fecha)}</b> · ${x.ordenes.length} ${x.ordenes.length===1?'orden':'órdenes'} · ${tr2(d.haTotal)} ha</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap">
+          <button onclick="trAbrirDia('${x.fecha}')" style="${b}">${d.modo==='sin' ? 'Repartir' : 'Editar'}</button>
+          <button onclick="trVerPDF('${x.fecha}')" style="${b2}">PDF</button>
+          ${d.modo !== 'sin' ? `<button onclick="tractEliminarDia('${x.fecha}')" style="${b2};color:#b00">Eliminar</button>` : ''}
+        </span>
+      </div>
+      <div style="font-size:12px;margin-top:3px">${estado}</div>
+    </div>`;
+  }).join('');
+  return `
+  <div style="font-weight:700;margin:6px 0 8px">Días del período</div>
+  <div class="card" style="padding:6px 14px;margin-bottom:12px;max-height:340px;overflow-y:auto">${filas || '<div style="color:var(--tx3);font-size:13px;padding:8px 0">Sin días con órdenes terminadas en el período.</div>'}</div>`;
+}
+
+// ══════ PDF POR DÍA (tractoristas) ══════
 let trPdfActual = null;
 
 function trArmarPDF(fecha, ords){
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({unit:'mm', format:'a4'});
-  const d = trDatosDia(fecha, ords);
+  const d = trModeloDia(fecha, ords);
   const V = [110,36,48], W = [255,255,255];
   const at = c => c.align ? {align:c.align} : {};
   const T = (txt, x, y, size, bold, rgb) => {
@@ -2199,36 +2416,31 @@ function trArmarPDF(fecha, ords){
     y += 6;
   });
   doc.setDrawColor(200,200,200); doc.line(14, y-3.5, 196, y-3.5);
-  fila(y+0.5, [{t:'Total',x:16},{t:tr2(d.haTotal),x:194,align:'right'}], false);
+  fila(y+0.5, [{t:'Total del día',x:16},{t:tr2(d.haTotal),x:194,align:'right'}], false);
   y += 12;
 
-  T(`Por tractorista: ${tr2(d.haConTractor)} ha ÷ ${d.trabajadores.length} = ${tr2(d.parte)} ha cada uno`, 14, y, 10.5, true, V);
+  if(d.modo === 'sin'){
+    T('Este día todavía no tiene reparto de hectáreas ni horas.', 14, y, 10, true, [180,83,9]);
+    return doc;
+  }
+  const base = d.modo === 'nuevo' ? d.haTotal : d.haConTractor;
+  const metodoTxt = d.modo === 'antiguo' ? 'Partes iguales (registro antiguo)' : TR_METODOS[d.metodo];
+  T(`Reparto: ${metodoTxt} · ${tr2(base)} ha entre ${d.reparto.length} ${d.reparto.length===1?'tractorista':'tractoristas'}`, 14, y, 10.5, true, V);
   y += 7;
-  cab(y, [{t:'Tractorista',x:16},{t:'Ha',x:120,align:'right'},{t:'Horas (inicio–término)',x:194,align:'right'}]); y += 6;
-  d.horas.forEach((h,i) => {
-    const txtH = h.hayRegistro ? `${tr2(h.horas)} h  (${h.detalle})` : 'Sin registro';
-    fila(y, [{t:h.nombre,x:16},{t:tr2(d.parte),x:120,align:'right'},{t:txtH,x:194,align:'right'}], i%2===1);
+  cab(y, [{t:'Tractorista',x:16},{t:'Ha',x:98,align:'right'},{t:'Horario',x:134,align:'right'},{t:'Horas',x:162,align:'right'},{t:'Extras',x:194,align:'right'}]); y += 6;
+  d.reparto.forEach((p,i) => {
+    fila(y, [{t:p.nombre,x:16},{t:tr2(p.ha),x:98,align:'right'},
+      {t:p.hayRegistro ? `${p.hi}-${p.ht}${p.desc ? ' (-'+p.desc+'m)' : ''}` : 'Sin registro',x:134,align:'right'},
+      {t:p.hayRegistro ? tr2(p.horas) : '-',x:162,align:'right'},
+      {t:p.hayRegistro ? tr2(p.extra) : '-',x:194,align:'right'}], i%2===1);
     y += 6;
   });
   y += 3;
-  if(d.sinTractor){
+  T(`Jornada normal: ${tr2(trJornada)} h · las horas sobre la jornada se cuentan como extras. Horas = término - inicio - descanso.`, 14, y, 7.5, false, [120,120,120]); y += 5;
+  if(d.sinTractor && d.modo !== 'nuevo'){
     T(`Órdenes sin tractorista: ${d.sinTractor} · ${tr2(d.haTotal - d.haConTractor)} ha (no entran en el reparto)`, 14, y, 8, false, [120,120,120]);
   }
   return doc;
-}
-
-function trListaPDF(desde, hasta){
-  const dias = trDiasConOrdenes(desde, hasta);
-  const btn = 'padding:8px 14px;border:none;border-radius:10px;background:var(--vino);color:#fff;font-weight:700;font-size:13px;cursor:pointer';
-  const filas = dias.map(x => {
-    const ha = x.ordenes.reduce((s,o) => s + (parseFloat(o.detalle?.hectareas)||0), 0);
-    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bd2);font-size:13px">
-      <span><b>${trFechaLarga(x.fecha)}</b> · ${x.ordenes.length} órdenes · ${tr2(ha)} ha</span>
-      <button onclick="trVerPDF('${x.fecha}')" style="${btn}">PDF</button></div>`;
-  }).join('');
-  return `
-  <div style="font-weight:700;margin:6px 0 8px">PDF por día (últimos 10 días del período)</div>
-  <div class="card" style="padding:6px 14px;margin-bottom:12px">${filas || '<div style="color:var(--tx3);font-size:13px;padding:8px 0">Sin días con órdenes terminadas en el período.</div>'}</div>`;
 }
 
 function trVerPDF(fecha){
@@ -2261,6 +2473,67 @@ function trVerPDF(fecha){
 }
 function trDescargarPDF(){
   if(trPdfActual) trPdfActual.doc.save(`resumen_${trPdfActual.fecha}.pdf`);
+}
+
+// ══════ EXCEL POR RANGO DE FECHAS (tractoristas) ══════
+// Hoja "Detalle": una fila por tractorista y día. Hoja "Resumen": totales por tractorista. Hoja "Órdenes": hectáreas por orden.
+function trDescargarExcel(){
+  if(typeof XLSX === 'undefined'){ showToast('La librería Excel no cargó. Recarga la página.','err'); return; }
+  const {desde, hasta} = trRango();
+  if(desde > hasta){ showToast('La fecha "Desde" es posterior a "Hasta"','err'); return; }
+  const dias = trDias(desde, hasta).slice().reverse();   // de la más antigua a la más reciente
+  if(!dias.length){ showToast('No hay órdenes terminadas en ese rango','err'); return; }
+  const detalle = [], ordenesHoja = [], porT = {};
+  const metodoTxt = d => d.modo === 'nuevo' ? TR_METODOS[d.metodo] : (d.modo === 'antiguo' ? 'Antiguo (partes iguales)' : 'Sin reparto');
+  dias.forEach(({fecha, ordenes: ords}) => {
+    const d = trModeloDia(fecha, ords);
+    d.filas.forEach(f => ordenesHoja.push({
+      'Fecha': trFechaLarga(fecha), 'Orden': f.num, 'Hectáreas': trRed(f.ha),
+      'Tractoristas de la orden': f.nombres.join(', ') || 'Sin tractorista'
+    }));
+    if(!d.reparto.length){
+      detalle.push({'Fecha': trFechaLarga(fecha), 'Tractorista': '(sin tractorista)', 'Ha del día': trRed(d.haTotal), 'Ha asignadas': 0,
+        'Método': metodoTxt(d), 'Hora inicio':'', 'Hora término':'', 'Descanso (min)':'', 'Horas trabajadas':'',
+        'Horas normales':'', 'Horas extras':'', 'Órdenes del día': d.ordenes.join(', ')});
+      return;
+    }
+    d.reparto.forEach(p => {
+      detalle.push({
+        'Fecha': trFechaLarga(fecha), 'Tractorista': p.nombre, 'Ha del día': trRed(d.haTotal), 'Ha asignadas': trRed(p.ha),
+        'Método': metodoTxt(d), 'Hora inicio': p.hi, 'Hora término': p.ht, 'Descanso (min)': p.hayRegistro ? p.desc : '',
+        'Horas trabajadas': p.hayRegistro ? trRed(p.horas) : '',
+        'Horas normales': p.hayRegistro ? trRed(Math.min(p.horas, trJornada)) : '',
+        'Horas extras': p.hayRegistro ? trRed(p.extra) : '',
+        'Órdenes del día': d.ordenes.join(', ')
+      });
+      const t = (porT[trKey(p.nombre)] = porT[trKey(p.nombre)] || {nombre:p.nombre, dias:0, ha:0, horas:0, normales:0, extras:0});
+      t.dias++; t.ha += p.ha; t.horas += p.horas; t.normales += Math.min(p.horas, trJornada); t.extras += p.extra;
+    });
+  });
+  const resumen = Object.values(porT).sort((a,b) => a.nombre.localeCompare(b.nombre,'es')).map(t => ({
+    'Tractorista': t.nombre, 'Días': t.dias, 'Ha asignadas': trRed(t.ha), 'Horas trabajadas': trRed(t.horas),
+    'Horas normales': trRed(t.normales), 'Horas extras': trRed(t.extras)
+  }));
+  if(resumen.length){
+    resumen.push({'Tractorista':'TOTAL', 'Días': resumen.reduce((s,r)=>s+r['Días'],0),
+      'Ha asignadas': trRed(resumen.reduce((s,r)=>s+r['Ha asignadas'],0)),
+      'Horas trabajadas': trRed(resumen.reduce((s,r)=>s+r['Horas trabajadas'],0)),
+      'Horas normales': trRed(resumen.reduce((s,r)=>s+r['Horas normales'],0)),
+      'Horas extras': trRed(resumen.reduce((s,r)=>s+r['Horas extras'],0))});
+  }
+  const wb = XLSX.utils.book_new();
+  const ws1 = XLSX.utils.json_to_sheet(detalle);
+  ws1['!cols'] = [12,26,11,12,24,11,12,14,15,14,12,28].map(w => ({wch:w}));
+  XLSX.utils.book_append_sheet(wb, ws1, 'Detalle');
+  const ws2 = XLSX.utils.json_to_sheet(resumen);
+  ws2['!cols'] = [26,8,13,16,15,13].map(w => ({wch:w}));
+  XLSX.utils.book_append_sheet(wb, ws2, 'Resumen');
+  const ws3 = XLSX.utils.json_to_sheet(ordenesHoja);
+  ws3['!cols'] = [12,10,11,40].map(w => ({wch:w}));
+  XLSX.utils.book_append_sheet(wb, ws3, 'Órdenes');
+  const quien = String(curUser.id||'dosificador').replace(/[^\w-]/g,'');
+  XLSX.writeFile(wb, `Tractoristas_${quien}_${desde}_a_${hasta}.xlsx`);
+  showToast('Excel descargado');
 }
 
 // ══════ EXCEL DE MIS ÓRDENES (dosificador) ══════
