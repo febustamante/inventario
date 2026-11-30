@@ -708,6 +708,20 @@ let chartInst = {}, extraLines = 4;
 let pinBuffer = '';
 let sheetsConnected = false;
 
+// Supabase entrega como máximo 1000 filas por consulta. Stock ya pasa de 1000
+// (una fila por producto y bodega) y los movimientos también: sin esto las filas
+// que sobran se pierden sin avisar y una bodega puede aparecer en 0.
+async function leerTodo(tabla, armar){
+  const PAG = 1000, todo = [];
+  for(let desde = 0; ; desde += PAG){
+    const { data, error } = await armar(sb.from(tabla).select('*')).range(desde, desde + PAG - 1);
+    if(error) return { data:null, error };
+    todo.push(...(data||[]));
+    if(!data || data.length < PAG) break;
+  }
+  return { data: todo, error: null };
+}
+
 // ── CACHE LOCAL (carga instantanea, sin esperar a Sheets) ──
 const CACHE_KEY = 'sanjose_cache_v1';
 
@@ -858,19 +872,15 @@ async function syncData() {
     if (e1) throw e1;
 
     // 2) Stock (todas las filas producto+ubicacion)
-    const { data: stk, error: e2 } = await sb
-      .from('stock').select('*');
+    const { data: stk, error: e2 } = await leerTodo('stock', q => q.order('producto_id').order('ubicacion_id'));
     if (e2) throw e2;
 
     // 3) Movimientos activos (historial)
-    const { data: movs, error: e3 } = await sb
-      .from('movimientos').select('*')
-      .eq('estado','ACTIVO').order('id', {ascending:false});
+    const { data: movs, error: e3 } = await leerTodo('movimientos', q => q.eq('estado','ACTIVO').order('id', {ascending:false}));
     if (e3) throw e3;
 
     // 4) Ordenes
-    const { data: ords, error: e4 } = await sb
-      .from('ordenes').select('*').order('creado_en', {ascending:false});
+    const { data: ords, error: e4 } = await leerTodo('ordenes', q => q.order('creado_en', {ascending:false}).order('id', {ascending:false}));
     if (e4) throw e4;
 
     // 5) Órdenes de compra (tabla nueva; si no existe, no rompe)
